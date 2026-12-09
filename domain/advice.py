@@ -49,7 +49,8 @@ def score(station, ahead, conservative_light, conservative_slope):
 
 def evaluate(prefs, station, payload, ahead):
     item = {**stop_card(station), "ahead_m": ahead, "feature_quality": payload["quality"],
-            "served_version": payload["served_version"], "cache": payload["cache"]}
+            "served_version": payload["served_version"], "cache": payload["cache"],
+            "cache_flags": payload["flags"]}
     evidence = payload["evidence"]
     if payload["access"] == "closed":
         return "excluded", warning(item, "patrol_closed", {})

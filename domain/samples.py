@@ -120,7 +120,24 @@ def source_stamp(conn, stop):
     return digest([tuple(row) for row in rows])
 
 
+# A brighter light reading is always better for the rider; a gentler slope is better.
+# Ranking by the conservative (error-adjusted) value makes the evidence independent of
+# packet arrival order and of the unit the field crew registered (lux or foot-candle).
+PREFER_HIGHER = {"light": True, "slope": False}
+
+
+def conservative_value(metric, canonical, error_bound):
+    return canonical - error_bound if metric == "light" else canonical + error_bound
+
+
 def interval(conn, stop, metric, as_of):
+    """Resolve one metric from every still-valid record observed for the night.
+
+    All packets measured up to ``as_of`` participate. Packets from withdrawn devices never
+    supply evidence, and packets that fail unit or calibration checks cannot qualify a
+    stop but still surface their trust flag. The choice is fully deterministic, so a
+    retry or a different packet arrival order produces the same conclusion and list.
+    """
     at = stops.iso(as_of)
     next_reading = conn.execute(
         """SELECT MIN(m.measured) AS measured
@@ -130,23 +147,59 @@ def interval(conn, stop, metric, as_of):
     rows = conn.execute(
         """SELECT m.*, d.withdrawn, d.calibration_error, d.expires
            FROM field_samples m JOIN survey_devices d ON d.reference=m.monument
-           WHERE stop=? AND d.medium=? AND m.measured<=?
-           ORDER BY m.measured DESC,d.calibration_error, m.monument,m.sequence DESC LIMIT 1""", (stop, metric, at),
+           WHERE m.stop=? AND d.medium=? AND m.measured<=?
+           ORDER BY m.measured DESC, m.monument, m.sequence DESC""", (stop, metric, at),
+    ).fetchall()
+    if not rows:
+        return {"quality": "missing", "value": None, "observed": None, "source": None,
+                "sequence": None, "error_bound": None, "valid_until": next_reading, "rejected": None}
+    latest = rows[0]
+
+    def fresh_until(row):
+        return min(stops.iso(stops.moment(row["measured"]) + TTL[metric]), row["expires"])
+
+    rejected = next(
+        ({"reason": row["classification"], "source": row["monument"], "sequence": row["sequence"],
+          "observed": row["measured"]}
+         for row in rows if not row["withdrawn"] and row["classification"] != "valid"),
+        None,
     )
-    row = rows.fetchone()
-    if row is None:
-        return {"quality": "missing", "valid_until": next_reading}
-    measured = stops.moment(row["measured"])
-    expires = min(stops.iso(measured + TTL[metric]), row["expires"])
-    valid_until = min([value for value in (next_reading, expires) if value and value > at], default=None)
-    quality = row["classification"]
-    if row["withdrawn"]:
-        quality = "source_withdrawn"
-    elif quality == "valid" and at >= expires:
-        quality = "stale"
-    value = row["canonical"] if quality == "valid" else None
-    return {"quality": quality, "value": value, "observed": row["measured"], "source": row["monument"],
-            "sequence": row["sequence"], "error_bound": row["calibration_error"], "valid_until": valid_until}
+    live = [row for row in rows
+            if not row["withdrawn"] and row["classification"] == "valid" and at < fresh_until(row)]
+    if not live:
+        expired_valid = next(
+            (row for row in rows if not row["withdrawn"] and row["classification"] == "valid"), None,
+        )
+        if expired_valid is not None:
+            row, quality = expired_valid, "stale"
+        elif latest["withdrawn"]:
+            row, quality = latest, "source_withdrawn"
+        else:
+            # The most recent rejected packet's trust flag explains why the metric cannot
+            # qualify; withdrawn devices never participate even if they were the newest.
+            row = latest
+            quality = "source_withdrawn" if any(item["withdrawn"] for item in rows) else latest["classification"]
+        return {"quality": quality, "value": None, "observed": row["measured"], "source": row["monument"],
+                "sequence": row["sequence"], "error_bound": row["calibration_error"],
+                "valid_until": _valid_until(at, next_reading, fresh_until(row)), "rejected": rejected}
+    prefer_higher = PREFER_HIGHER[metric]
+    chosen = max(
+        live,
+        key=lambda row: (
+            conservative_value(metric, row["canonical"], row["calibration_error"]) * (1 if prefer_higher else -1),
+            row["measured"], row["monument"], row["sequence"],
+        ),
+    )
+    expires = fresh_until(chosen)
+    valid_until = _valid_until(at, next_reading, expires)
+    return {"quality": "valid", "value": chosen["canonical"], "observed": chosen["measured"],
+            "source": chosen["monument"], "sequence": chosen["sequence"],
+            "error_bound": chosen["calibration_error"], "valid_until": valid_until, "rejected": rejected}
+
+
+def _valid_until(at, next_reading, expires):
+    candidates = [value for value in (next_reading, expires) if value and value > at]
+    return min(candidates, default=None)
 
 
 def survey(conn, data, role):

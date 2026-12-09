@@ -45,13 +45,26 @@ class AdviceTests(PatrolTest):
         self.assertTrue(pine["compatible"])
         self.assertNotEqual(pine["client_fields"], pine["alternative_fields"])
 
-    def test_invalid_new_light_packet_degrades_next_route_recommendation(self):
+    def test_invalid_new_light_packet_is_ignored_but_flagged_while_good_evidence_holds(self):
         self.recommend()
         samples.receive(self.conn, seed.fixture("bad-light.json"), "operator")
         result = self.recommend()
+        # The lumen packet supplies no evidence; the still-valid 27 lux reading keeps the
+        # stop qualified regardless of arrival order, and the trust warning stays attached.
+        self.assertEqual([row["stop"] for row in result["stops"]], ["PINE-SLUICE"])
+        pine = result["stops"][0]
+        self.assertEqual(pine["feature_quality"], "measured")
+        self.assertIn("light_unit_incompatible", pine["cache_flags"])
+
+    def test_withdrawn_device_cannot_keep_stop_qualified(self):
+        # Withdrawing the only light source removes its readings from the evidence pool;
+        # the stop can no longer qualify on measured brightness.
+        samples.quarantine_device(self.conn, {"device": "LUX-RANGER", "partner": "NIGHT-PATROL"}, "admin")
+        result = self.recommend()
         self.assertEqual(result["stops"], [])
         pine = next(row for row in result["excluded"] if row["stop"] == "PINE-SLUICE")
-        self.assertEqual(pine["flags"], ["light_unit_incompatible"])
+        self.assertEqual(pine["reason"], "evidence_required")
+        self.assertIn("light_source_withdrawn", pine["flags"])
 
     def test_arrival_time_disqualifies_about_to_expire_lighting(self):
         before_expiry = "2030-10-11T06:59:00+08:00"

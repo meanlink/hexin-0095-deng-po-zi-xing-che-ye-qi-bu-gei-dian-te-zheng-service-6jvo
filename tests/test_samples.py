@@ -12,8 +12,14 @@ class SampleTests(PatrolTest):
         result = samples.receive(self.conn, seed.fixture("bad-light.json"), "operator")
         self.assertEqual(result["quality"], "unit_incompatible")
         evidence = samples.interval(self.conn, "PINE-SLUICE", "light", stops.moment(seed.AS_OF))
-        self.assertEqual(evidence["quality"], "unit_incompatible")
-        self.assertIsNone(evidence["value"])
+        # The rejected packet never becomes evidence: the still-valid 27 lux record keeps
+        # the stop qualified, while the trust problem remains visible for the desk.
+        self.assertEqual(evidence["quality"], "valid")
+        self.assertEqual(evidence["value"], 27)
+        self.assertEqual(evidence["rejected"]["reason"], "unit_incompatible")
+        self.assertIsNone(
+            samples.interval(self.conn, "HILL-ECHO", "slope", stops.moment(seed.AS_OF))["rejected"],
+        )
 
     def test_out_of_calibration_reading_keeps_value_out_of_online_features(self):
         body = self.sample(sequence=1410, measured="2030-10-02T10:00:00Z")
@@ -23,6 +29,10 @@ class SampleTests(PatrolTest):
         self.assertEqual(bad["quality"], "outside_calibration")
         row = self.conn.execute("SELECT canonical FROM field_samples WHERE sequence=1411").fetchone()
         self.assertIsNone(row["canonical"])
+        # Aggregation keeps the later valid record as evidence but carries the trust warning.
+        evidence = samples.interval(self.conn, "PINE-SLUICE", "light", stops.moment(seed.AS_OF))
+        self.assertEqual((evidence["quality"], evidence["rejected"]["reason"]),
+                         ("valid", "outside_calibration"))
 
     def test_packet_repeat_is_idempotent_but_changed_number_rejected(self):
         original = self.sample()

@@ -20,7 +20,15 @@ def active_state(row):
 
 def quality(data):
     flags = [f"{name}_{reading['quality']}" for name, reading in data.items() if reading["quality"] != "valid"]
-    return "measured" if not flags else "degraded", sorted(flags)
+    kind = "measured" if not flags else "degraded"
+    # A rejected packet (bad unit or outside calibration) never supplies evidence, but when
+    # other still-valid records qualify the stop it remains "measured" with a warning flag.
+    warnings = [
+        f"{name}_{reading['rejected']['reason']}"
+        for name, reading in data.items()
+        if reading["quality"] == "valid" and reading.get("rejected")
+    ]
+    return kind, sorted(flags + warnings)
 
 
 def compiled(station, schema, readings):
